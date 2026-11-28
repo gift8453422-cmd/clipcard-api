@@ -1,5 +1,4 @@
-import { GoogleGenAI } from "@google/genai";
-
+// Clean tracking parameters from social URLs
 function normalizeUrl(rawUrl) {
   try {
     const u = new URL(rawUrl.trim());
@@ -15,6 +14,7 @@ function normalizeUrl(rawUrl) {
   }
 }
 
+// Fetch transcript from Supadata
 async function fetchSupadataTranscript(videoUrl, apiKey) {
   const endpoint = `https://api.supadata.ai/v1/transcript?url=${encodeURIComponent(videoUrl)}&text=true&mode=auto`;
   
@@ -32,6 +32,7 @@ async function fetchSupadataTranscript(videoUrl, apiKey) {
         : "";
   }
 
+  // If Supadata is processing audio asynchronously (HTTP 202)
   if (res.status === 202) {
     const { jobId } = await res.json();
     if (!jobId) throw new Error("Missing Supadata jobId");
@@ -62,43 +63,9 @@ async function fetchSupadataTranscript(videoUrl, apiKey) {
   throw new Error(`Supadata error (${res.status}): ${errText}`);
 }
 
-export default async function handler(req, res) {
-  res.setHeader("Access-Control-Allow-Origin", "*");
-  res.setHeader("Access-Control-Allow-Methods", "POST, OPTIONS");
-  res.setHeader("Access-Control-Allow-Headers", "Content-Type");
-
-  if (req.method === "OPTIONS") {
-    return res.status(200).end();
-  }
-
-  if (req.method !== "POST") {
-    return res.status(405).json({ error: "Only POST requests allowed" });
-  }
-
-  try {
-    const { url, category = "Auto", language = "English" } = req.body || {};
-    if (!url || !url.startsWith("http")) {
-      return res.status(400).json({ error: "Valid video URL is required" });
-    }
-
-    const SUPADATA_KEY = process.env.SUPADATA_API_KEY;
-    const GEMINI_KEY = process.env.GEMINI_API_KEY;
-
-    if (!SUPADATA_KEY || !GEMINI_KEY) {
-      return res.status(500).json({ error: "Server API keys not configured" });
-    }
-
-    const cleanUrl = normalizeUrl(url);
-
-    const transcript = await fetchSupadataTranscript(cleanUrl, SUPADATA_KEY);
-    if (!transcript || transcript.trim().length < 15) {
-      return res.status(422).json({
-        error: "No spoken audio found in this video (music-only). Try uploading a screenshot of on-screen text!"
-      });
-    }
-
-    const ai = new GoogleGenAI({ apiKey: GEMINI_KEY });
-    const prompt = `
+// Call Google Gemini 2.5 Flash via native REST API (Zero external npm libraries needed!)
+async function analyzeWithGemini(transcript, language, category, apiKey) {
+  const prompt = `
 You are ClipCard AI, a social video action-card organizer.
 Analyze this video transcript and return a structured JSON card.
 
@@ -135,13 +102,65 @@ ${transcript.slice(0, 12000)}
 """
 `;
 
-    const geminiRes = await ai.models.generateContent({
-      model: "gemini-2.5-flash",
-      contents: prompt,
-      config: { responseMimeType: "application/json" }
-    });
+  const geminiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${apiKey}`;
+  
+  const res = await fetch(geminiUrl, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      contents: [{ parts: [{ text: prompt }] }],
+      generationConfig: { responseMimeType: "application/json" }
+    })
+  });
 
-    const cardData = JSON.parse((geminiRes.text || "{}").trim());
+  if (!res.ok) {
+    const errorBody = await res.text();
+    throw new Error(`Gemini API error (${res.status}): ${errorBody}`);
+  }
+
+  const data = await res.json();
+  const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text || "{}";
+  return JSON.parse(rawText.trim());
+}
+
+export default async function handler(req, res) {
+  res.setHeader("Access-Control-Allow-Origin", "*");
+  res.setHeader("Access-Control-Allow-Methods", "POST, OPTIONS");
+  res.setHeader("Access-Control-Allow-Headers", "Content-Type");
+
+  if (req.method === "OPTIONS") {
+    return res.status(200).end();
+  }
+
+  if (req.method !== "POST") {
+    return res.status(405).json({ error: "Only POST requests allowed" });
+  }
+
+  try {
+    const { url, category = "Auto", language = "English" } = req.body || {};
+    if (!url || !url.startsWith("http")) {
+      return res.status(400).json({ error: "Valid video URL is required" });
+    }
+
+    const SUPADATA_KEY = process.env.SUPADATA_API_KEY;
+    const GEMINI_KEY = process.env.GEMINI_API_KEY;
+
+    if (!SUPADATA_KEY || !GEMINI_KEY) {
+      return res.status(500).json({ error: "Server API keys not configured in Vercel" });
+    }
+
+    const cleanUrl = normalizeUrl(url);
+
+    // 1. Fetch transcript from video
+    const transcript = await fetchSupadataTranscript(cleanUrl, SUPADATA_KEY);
+    if (!transcript || transcript.trim().length < 15) {
+      return res.status(422).json({
+        error: "No spoken audio found in this video (music-only). Try uploading a screenshot of on-screen text!"
+      });
+    }
+
+    // 2. Extract structured card with Gemini
+    const cardData = await analyzeWithGemini(transcript, language, category, GEMINI_KEY);
 
     return res.status(200).json({
       success: true,
