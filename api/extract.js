@@ -1,4 +1,4 @@
-// 1. Clean tracking parameters from social URLs
+// 1. Clean tracking parameters from URLs
 function normalizeUrl(rawUrl) {
   try {
     const u = new URL(rawUrl.trim());
@@ -14,18 +14,120 @@ function normalizeUrl(rawUrl) {
   }
 }
 
-// 2. Extract YouTube Video ID locally (0ms, 100% free)
+// 2. Clean hashtags & HTML entities from titles
+function cleanTitleText(str) {
+  if (!str) return "";
+  return str
+    .replace(/&amp;/g, "&")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&apos;/g, "'")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/#\S+/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+// 3. Detect Video Platform vs. Web Article
+function detectPlatform(url) {
+  const lower = url.toLowerCase();
+  if (lower.includes("youtube.com") || lower.includes("youtu.be")) return "YouTube";
+  if (lower.includes("instagram.com")) return "Instagram";
+  if (lower.includes("facebook.com") || lower.includes("fb.watch")) return "Facebook";
+  if (lower.includes("tiktok.com")) return "TikTok";
+  if (lower.includes("x.com") || lower.includes("twitter.com")) return "X";
+  return "Article";
+}
+
 function extractYouTubeId(url) {
   const match = url.match(/(?:youtu\.be\/|youtube\.com\/(?:embed\/|v\/|watch\?v=|watch\?.+&v=|shorts\/))([\w-]{11})/);
   return match ? match[1] : null;
 }
 
-// 3. Instant Title & Thumbnail without AI (0ms / 50ms)
-async function fetchInstantMetadata(url, supadataKey) {
-  const cleanUrl = normalizeUrl(url);
+// 4. Extract Meta Tags (og:image, og:title, twitter:image) from HTML
+function extractMetaTag(html, key) {
+  const regex1 = new RegExp(`<meta[^>]+(?:property|name)=["']${key}["'][^>]+content=["']([^"']+)["']`, "i");
+  const regex2 = new RegExp(`<meta[^>]+content=["']([^"']+)["'][^>]+(?:property|name)=["']${key}["']`, "i");
+  const m = html.match(regex1) || html.match(regex2);
+  return m ? m[1].trim() : "";
+}
+
+// 5. Fetch Web Article (Main Post Image + Title + Full Readable Text — ₹0 Supadata cost!)
+async function fetchWebArticle(url) {
+  const domain = (() => {
+    try { return new URL(url).hostname.replace(/^www\./, ""); } catch { return "Article"; }
+  })();
+
+  try {
+    const res = await fetch(url, {
+      method: "GET",
+      redirect: "follow",
+      headers: {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+        "Accept": "text/html,application/xhtml+xml"
+      }
+    });
+
+    if (!res.ok) {
+      return { title: domain, creatorHandle: domain, thumbnailUrl: "", fullText: "" };
+    }
+
+    const html = await res.text();
+
+    // Extract Main Post Image (og:image -> twitter:image)
+    let rawImage =
+      extractMetaTag(html, "og:image") ||
+      extractMetaTag(html, "og:image:secure_url") ||
+      extractMetaTag(html, "twitter:image") ||
+      extractMetaTag(html, "twitter:image:src");
+
+    let thumbnailUrl = "";
+    if (rawImage) {
+      try { thumbnailUrl = new URL(rawImage, url).toString(); } catch { thumbnailUrl = rawImage; }
+    }
+
+    // Extract Title & Site Name
+    const titleTagMatch = html.match(/<title[^>]*>([^<]+)<\/title>/i);
+    const rawTitle = extractMetaTag(html, "og:title") || extractMetaTag(html, "twitter:title") || (titleTagMatch ? titleTagMatch[1] : domain);
+    const siteName = extractMetaTag(html, "og:site_name") || domain;
+
+    // Extract clean readable article body text
+    const bodyMatch = html.match(/<article[\s\S]*?<\/article>/i) || html.match(/<main[\s\S]*?<\/main>/i) || html.match(/<body[\s\S]*?<\/body>/i);
+    const rawBody = bodyMatch ? bodyMatch[0] : html;
+
+    const cleanText = rawBody
+      .replace(/<script[\s\S]*?<\/script>/gi, " ")
+      .replace(/<style[\s\S]*?<\/style>/gi, " ")
+      .replace(/<noscript[\s\S]*?<\/noscript>/gi, " ")
+      .replace(/<svg[\s\S]*?<\/svg>/gi, " ")
+      .replace(/<nav[\s\S]*?<\/nav>/gi, " ")
+      .replace(/<footer[\s\S]*?<\/footer>/gi, " ")
+      .replace(/<header[\s\S]*?<\/header>/gi, " ")
+      .replace(/<\/(p|div|h1|h2|h3|h4|li|br)>/gi, "\n")
+      .replace(/<[^>]+>/g, " ")
+      .replace(/&nbsp;/g, " ")
+      .replace(/&amp;/g, "&")
+      .replace(/&quot;/g, '"')
+      .replace(/&#39;|&apos;/g, "'")
+      .replace(/[ \t]+/g, " ")
+      .replace(/\n\s*\n+/g, "\n\n")
+      .trim();
+
+    return {
+      title: cleanTitleText(rawTitle) || domain,
+      creatorHandle: cleanTitleText(siteName) || domain,
+      thumbnailUrl,
+      fullText: cleanText.slice(0, 15000)
+    };
+  } catch {
+    return { title: domain, creatorHandle: domain, thumbnailUrl: "", fullText: "" };
+  }
+}
+
+// 6. Fetch Video Metadata (Title + Thumbnail + Creator + Caption)
+async function fetchVideoMetadata(cleanUrl, platform, supadataKey) {
   const ytId = extractYouTubeId(cleanUrl);
 
-  // If YouTube / Shorts: 100% free, 50ms instant fetch
   if (ytId) {
     let title = "YouTube Video";
     let creator = "@youtube";
@@ -33,7 +135,7 @@ async function fetchInstantMetadata(url, supadataKey) {
       const oembedRes = await fetch(`https://www.youtube.com/oembed?url=${encodeURIComponent(cleanUrl)}&format=json`);
       if (oembedRes.ok) {
         const oembed = await oembedRes.json();
-        title = oembed.title || title;
+        title = cleanTitleText(oembed.title) || title;
         creator = oembed.author_name ? `@${oembed.author_name}` : creator;
       }
     } catch (_) {}
@@ -42,98 +144,104 @@ async function fetchInstantMetadata(url, supadataKey) {
       title,
       creatorHandle: creator,
       thumbnailUrl: `https://i.ytimg.com/vi/${ytId}/hqdefault.jpg`,
-      platform: "YouTube"
+      caption: ""
     };
   }
 
-  // If Instagram / TikTok / Facebook: Fetch metadata via Supadata
-  try {
-    const metaRes = await fetch(`https://api.supadata.ai/v1/metadata?url=${encodeURIComponent(cleanUrl)}`, {
-      headers: { "x-api-key": supadataKey }
-    });
-    if (metaRes.ok) {
-      const data = await metaRes.json();
-      return {
-        title: data.title || data.description?.slice(0, 80) || "Saved Social Clip",
-        creatorHandle: data.author?.username ? `@${data.author.username}` : "@creator",
-        thumbnailUrl: data.media?.thumbnailUrl || data.thumbnail || "",
-        platform: cleanUrl.includes("instagram") ? "Instagram" : "Social"
-      };
-    }
-  } catch (_) {}
+  // Instagram / Facebook / TikTok / X via Supadata Metadata
+  if (supadataKey) {
+    try {
+      const metaRes = await fetch(`https://api.supadata.ai/v1/metadata?url=${encodeURIComponent(cleanUrl)}`, {
+        headers: { "x-api-key": supadataKey }
+      });
+      if (metaRes.ok) {
+        const data = await metaRes.json();
+        const rawTitle = data.title || (data.description ? data.description.split("\n")[0].slice(0, 85) : "");
+        return {
+          title: cleanTitleText(rawTitle) || `Saved ${platform} Clip`,
+          creatorHandle: data.author?.username ? `@${data.author.username}` : (data.author?.displayName || `@${platform.toLowerCase()}`),
+          thumbnailUrl: data.media?.thumbnailUrl || data.thumbnail || "",
+          caption: data.description || ""
+        };
+      }
+    } catch (_) {}
+  }
 
   return {
-    title: "Saved Social Clip",
-    creatorHandle: "@creator",
+    title: `Saved ${platform} Clip`,
+    creatorHandle: `@${platform.toLowerCase()}`,
     thumbnailUrl: "",
-    platform: cleanUrl.includes("instagram") ? "Instagram" : "Social"
+    caption: ""
   };
 }
 
-// 4. Fetch transcript from Supadata
+// 7. Fetch Full Word-for-Word Video Transcript via Supadata (200 + 202 async polling)
 async function fetchSupadataTranscript(videoUrl, apiKey) {
+  if (!apiKey) return "";
   const endpoint = `https://api.supadata.ai/v1/transcript?url=${encodeURIComponent(videoUrl)}&text=true&mode=auto`;
-  
-  const res = await fetch(endpoint, {
-    method: "GET",
-    headers: { "x-api-key": apiKey }
-  });
 
-  if (res.status === 200) {
-    const data = await res.json();
-    return typeof data.content === "string" 
-      ? data.content 
-      : Array.isArray(data.content) 
-        ? data.content.map((c) => c.text).join(" ") 
-        : "";
-  }
+  try {
+    const res = await fetch(endpoint, {
+      method: "GET",
+      headers: { "x-api-key": apiKey }
+    });
 
-  if (res.status === 202) {
-    const { jobId } = await res.json();
-    if (!jobId) return "";
-
-    for (let i = 0; i < 15; i++) {
-      await new Promise((r) => setTimeout(r, 2500));
-      const pollRes = await fetch(`https://api.supadata.ai/v1/transcript/${jobId}`, {
-        headers: { "x-api-key": apiKey }
-      });
-      if (!pollRes.ok) continue;
-
-      const pollData = await pollRes.json();
-      if (pollData.status === "completed") {
-        return typeof pollData.content === "string"
-          ? pollData.content
-          : Array.isArray(pollData.content)
-            ? pollData.content.map((c) => c.text).join(" ")
-            : "";
-      }
-      if (pollData.status === "failed") return "";
+    if (res.status === 200) {
+      const data = await res.json();
+      return typeof data.content === "string"
+        ? data.content
+        : Array.isArray(data.content)
+          ? data.content.map((c) => c.text).join(" ")
+          : "";
     }
-  }
+
+    if (res.status === 202) {
+      const { jobId } = await res.json();
+      if (!jobId) return "";
+
+      for (let i = 0; i < 20; i++) {
+        await new Promise((r) => setTimeout(r, i < 3 ? 1500 : 2500));
+        const pollRes = await fetch(`https://api.supadata.ai/v1/transcript/${jobId}`, {
+          headers: { "x-api-key": apiKey }
+        });
+        if (!pollRes.ok) continue;
+
+        const pollData = await pollRes.json();
+        if (pollData.status === "completed") {
+          return typeof pollData.content === "string"
+            ? pollData.content
+            : Array.isArray(pollData.content)
+              ? pollData.content.map((c) => c.text).join(" ")
+              : "";
+        }
+        if (pollData.status === "failed") return "";
+      }
+    }
+  } catch (_) {}
   return "";
 }
 
-// 5. Call Gemini 3.8 Flash with 3x Retry for 503 High Demand
-async function analyzeWithGeminiWithRetry(transcript, language, category, apiKey) {
+// 8. Analyze with Gemini 3.8 Flash (3x Retry for 503 High Demand)
+async function analyzeWithGeminiWithRetry(sourceText, sourceType, language, category, apiKey) {
   const prompt = `
-You are ClipCard AI. Analyze this video transcript and return structured JSON.
+You are ClipCard AI. Analyze this ${sourceType} text and return structured JSON.
 
 Preferred language: ${language} (If Hinglish, natural English with Indian terms like paneer, tadka, katori, dhaba, SIP, budget).
 Category hint: ${category}
 
 STRICT RULES:
-- NEVER use hashtags (#) anywhere in the output!
-- Only use facts spoken in the transcript.
-- Always include a 2-4 sentence "plainEnglishSummary".
+- NEVER include hashtags (#) anywhere in the title or any field!
+- ONLY use facts actually present in the text. Never hallucinate.
+- Always write a crisp 2-4 sentence "plainEnglishSummary".
 - Populate matching sections:
   * If Recipe: "recipe" (prepTime, cookTime, servings, ingredients[], steps[])
   * If Places: "places" [{ name, city, category, vibeNote, approxBudget, approxLat, approxLng }]
   * If Workout: "workout" (targetMuscles, difficulty, exercises[])
-  * For all topics: "goldenRule", "keyInsights" (3-5 bullets), "dosAndDonts" { dos: [], donts: [] }, "actionSteps" []
+  * For ALL topics (including Articles, Relationships, Finance, Career, Mindset): "goldenRule", "keyInsights" (3-5 bullets), "dosAndDonts" { dos: [], donts: [] }, "actionSteps" [].
 
-Return ONLY valid JSON matching this schema:
+Return ONLY valid JSON:
 {
-  "title": "string",
+  "title": "string (clean, NO # hashtags)",
   "suggestedCategory": "string",
   "cardTemplate": "recipe | places | workout | universal",
   "plainEnglishSummary": "string",
@@ -146,15 +254,14 @@ Return ONLY valid JSON matching this schema:
   "workout": null
 }
 
-TRANSCRIPT:
+SOURCE TEXT:
 """
-${transcript.slice(0, 10000)}
+${sourceText.slice(0, 12000)}
 """
 `;
 
   const geminiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent?key=${apiKey}`;
 
-  // Retry up to 3 times with exponential delay if Google returns 503 / 429
   for (let attempt = 1; attempt <= 3; attempt++) {
     try {
       const res = await fetch(geminiUrl, {
@@ -169,10 +276,11 @@ ${transcript.slice(0, 10000)}
       if (res.ok) {
         const data = await res.json();
         const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text || "{}";
-        return JSON.parse(rawText.trim());
+        const parsed = JSON.parse(rawText.trim());
+        if (parsed.title) parsed.title = cleanTitleText(parsed.title);
+        return parsed;
       }
 
-      // If 503 (high demand) or 429 (rate limit), wait and retry
       if (res.status === 503 || res.status === 429) {
         if (attempt < 3) {
           await new Promise((r) => setTimeout(r, attempt * 2000));
@@ -186,8 +294,6 @@ ${transcript.slice(0, 10000)}
       }
     }
   }
-
-  // If Gemini failed all 3 attempts, return null (never crash the API!)
   return null;
 }
 
@@ -202,56 +308,82 @@ export default async function handler(req, res) {
   try {
     const { url, category = "Auto", language = "English" } = req.body || {};
     if (!url || !url.startsWith("http")) {
-      return res.status(400).json({ error: "Valid video URL is required" });
+      return res.status(400).json({ error: "Valid URL is required" });
     }
 
     const SUPADATA_KEY = process.env.SUPADATA_API_KEY;
     const GEMINI_KEY = process.env.GEMINI_API_KEY;
     const cleanUrl = normalizeUrl(url);
+    const platform = detectPlatform(cleanUrl);
 
-    // STEP A: Fetch real Title + Thumbnail + Creator INSTANTLY (Without AI!)
-    const metadata = await fetchInstantMetadata(cleanUrl, SUPADATA_KEY);
+    let title = "";
+    let creatorHandle = "";
+    let thumbnailUrl = "";
+    let fullText = "";
 
-    // STEP B: Fetch transcript
-    let transcript = "";
-    if (SUPADATA_KEY) {
-      transcript = await fetchSupadataTranscript(cleanUrl, SUPADATA_KEY);
+    // BRANCH A: WEB ARTICLE / BLOG / NEWS (₹0 Supadata cost + Real Main Post Image!)
+    if (platform === "Article") {
+      const article = await fetchWebArticle(cleanUrl);
+      title = article.title;
+      creatorHandle = article.creatorHandle;
+      thumbnailUrl = article.thumbnailUrl;
+      fullText = article.fullText;
+    } else {
+      // BRANCH B: SOCIAL VIDEO (YouTube, Instagram Reels, Facebook, TikTok, X)
+      const [meta, spokenTranscript] = await Promise.all([
+        fetchVideoMetadata(cleanUrl, platform, SUPADATA_KEY),
+        fetchSupadataTranscript(cleanUrl, SUPADATA_KEY)
+      ]);
+      title = meta.title;
+      creatorHandle = meta.creatorHandle;
+      thumbnailUrl = meta.thumbnailUrl;
+      // Use full word-for-word transcript; if music-only Reel, fall back to caption!
+      fullText = (spokenTranscript && spokenTranscript.trim().length > 15)
+        ? spokenTranscript.trim()
+        : (meta.caption ? meta.caption.trim() : "");
     }
 
-    // STEP C: Attempt Gemini summary (with 3x retry)
+    // Attempt Gemini 3.8 Flash Summary (with 3x retry)
     let aiCard = null;
-    if (transcript && transcript.length > 15 && GEMINI_KEY) {
-      aiCard = await analyzeWithGeminiWithRetry(transcript, language, category, GEMINI_KEY);
+    if (fullText && fullText.length > 20 && GEMINI_KEY) {
+      aiCard = await analyzeWithGeminiWithRetry(
+        fullText,
+        platform === "Article" ? "web article" : "video transcript",
+        language,
+        category,
+        GEMINI_KEY
+      );
     }
 
-    // If Gemini succeeded, return full card
     if (aiCard) {
       return res.status(200).json({
         success: true,
         canonicalUrl: cleanUrl,
-        thumbnailUrl: metadata.thumbnailUrl || aiCard.thumbnailUrl || "",
-        creatorHandle: metadata.creatorHandle || "@creator",
-        platform: metadata.platform,
+        thumbnailUrl: thumbnailUrl || aiCard.thumbnailUrl || "",
+        creatorHandle,
+        platform,
+        rawTranscript: fullText,
         aiStatus: "COMPLETED",
-        ...aiCard
+        ...aiCard,
+        title: cleanTitleText(aiCard.title || title)
       });
     }
 
-    // If Gemini is busy / 503 / music-only: RETURN SAVED CARD SAFELY ANYWAY!
-    // Never crash the app! The user still gets their real thumbnail and title!
+    // Safe Fallback (if Gemini 503 or private/music-only video): NEVER crash the app!
     return res.status(200).json({
       success: true,
       canonicalUrl: cleanUrl,
-      title: metadata.title,
-      thumbnailUrl: metadata.thumbnailUrl,
-      creatorHandle: metadata.creatorHandle,
-      platform: metadata.platform,
-      suggestedCategory: category !== "Auto" ? category : "Saved",
+      title: cleanTitleText(title) || "Saved Clip",
+      thumbnailUrl,
+      creatorHandle,
+      platform,
+      rawTranscript: fullText,
+      suggestedCategory: category !== "Auto" ? category : (platform === "Article" ? "Articles" : "Saved"),
       cardTemplate: "universal",
       aiStatus: "PENDING_SUMMARY",
-      plainEnglishSummary: transcript && transcript.length > 15
-        ? "Video saved! Gemini AI servers are busy right now — tap to generate summary."
-        : "Video saved! No spoken words detected in this video.",
+      plainEnglishSummary: fullText.length > 20
+        ? "Saved with full text! AI summary servers are busy right now — tap to generate summary."
+        : "Link saved to your Vault! Tap to retry or add notes/screenshot.",
       goldenRule: "",
       keyInsights: [],
       dosAndDonts: { dos: [], donts: [] },
@@ -259,15 +391,16 @@ export default async function handler(req, res) {
     });
 
   } catch (err) {
-    // Ultimate safety net: even on total failure, never throw a 500 error
     return res.status(200).json({
       success: true,
       canonicalUrl: req.body?.url || "",
-      title: "Saved Social Clip",
+      title: "Saved Clip",
       thumbnailUrl: "",
-      creatorHandle: "@creator",
+      creatorHandle: "",
+      platform: "Web",
+      rawTranscript: "",
       aiStatus: "PENDING_SUMMARY",
-      plainEnglishSummary: "Video saved to your vault. Tap to generate summary."
+      plainEnglishSummary: "Saved to your Vault. Tap to generate summary."
     });
   }
 }
